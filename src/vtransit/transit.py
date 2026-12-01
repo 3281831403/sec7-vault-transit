@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import copy
 import hashlib
 import hmac
 
 STAGES = ("pending", "key-loaded", "encoded", "sealed", "committed")
-_SESSION_FIELDS = ("keyring", "token", "seal", "result")
 
 
 def _b64encode(raw: bytes) -> str:
@@ -16,12 +16,12 @@ def _b64encode(raw: bytes) -> str:
 
 
 def _b64decode(text: str):
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str):
         return None
     padded = text + "=" * (-len(text) % 4)
     try:
-        return base64.urlsafe_b64decode(padded.encode("ascii"))
-    except (ValueError, UnicodeEncodeError):
+        return base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+    except (binascii.Error, ValueError, UnicodeEncodeError):
         return None
 
 
@@ -41,22 +41,29 @@ def parse_keyring(raw):
             return None
         clean = {}
         for version_key, payload in versions.items():
-            if not isinstance(version_key, str) or not version_key.isdigit():
+            if isinstance(version_key, int) and not isinstance(version_key, bool):
+                number = version_key
+            elif isinstance(version_key, str) and version_key.isascii() and version_key.isdigit():
+                number = int(version_key)
+            else:
                 return None
-            number = int(version_key)
             if number < 1 or not isinstance(payload, dict):
                 return None
+            if number in clean:
+                return None
             material = payload.get("material")
-            if not isinstance(material, str):
+            if not isinstance(material, str) or not material:
                 return None
             created = payload.get("created", 0)
             if not isinstance(created, int) or isinstance(created, bool):
                 return None
             clean[number] = {"material": material, "created": created}
-        ordered = {str(number): clean[number] for number in sorted(clean)}
         minimum = entry.get("min_decryption_version")
         if not isinstance(minimum, int) or isinstance(minimum, bool) or minimum < 1:
             return None
+        if minimum > max(clean):
+            return None
+        ordered = {str(number): clean[number] for number in sorted(clean)}
         out[name] = {"versions": ordered, "min_decryption_version": minimum}
     return {"keys": out}
 
@@ -67,9 +74,12 @@ def canonical_context(context):
         return ""
     if not isinstance(context, dict):
         return None
+    if not all(isinstance(key, str) for key in context):
+        return None
     parts = []
-    for key, value in context.items():
-        if not isinstance(key, str) or not isinstance(value, str):
+    for key in sorted(context):
+        value = context[key]
+        if not isinstance(value, str):
             return None
         if not key or ";" in key or "=" in key or ";" in value:
             return None
@@ -81,7 +91,29 @@ def canonical_context(context):
 
 
 def _latest(entry):
-    return max(int(version) for version in entry["versions"])
+    versions = entry.get("versions")
+    if not isinstance(versions, dict) or not versions:
+        return None
+    numbers = []
+    for version_key in versions:
+        try:
+            numbers.append(int(version_key))
+        except (TypeError, ValueError):
+            return None
+    return max(numbers)
+
+
+def _find_version(entry, version):
+    versions = entry.get("versions")
+    if not isinstance(versions, dict):
+        return None
+    for version_key, payload in versions.items():
+        try:
+            if int(version_key) == version:
+                return payload
+        except (TypeError, ValueError):
+            continue
+    return None
 
 
 def _keystream(material, nonce, length):
@@ -93,31 +125,37 @@ def _keystream(material, nonce, length):
     return b"".join(blocks)[:length]
 
 
-def _tag(material, context, nonce, ciphertext):
-    blob = "|".join([nonce.hex(), ciphertext.hex()])
+def _tag(material, context, version, nonce, ciphertext):
+    blob = "|".join([str(version), context, nonce.hex(), ciphertext.hex()])
     return hmac.new(material.encode("utf-8"), blob.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
 
 
-def _encrypt(keyring, key_name, plaintext, context, version=None):
+def _encrypt(keyring, key_name, plaintext, context):
     if not isinstance(keyring, dict) or not isinstance(key_name, str) or not isinstance(plaintext, str):
         return None
-    entry = (keyring.get("keys") or {}).get(key_name)
+    keys = keyring.get("keys")
+    if not isinstance(keys, dict):
+        return None
+    entry = keys.get(key_name)
     if not isinstance(entry, dict):
         return None
     aad = canonical_context(context)
     if aad is None:
         return None
+    version = _latest(entry)
     if version is None:
-        version = entry["min_decryption_version"]
-    chosen = entry["versions"].get(str(version))
+        return None
+    chosen = _find_version(entry, version)
     if not isinstance(chosen, dict):
         return None
-    material = chosen["material"]
+    material = chosen.get("material")
+    if not isinstance(material, str) or not material:
+        return None
     nonce = hashlib.sha256((material + "|" + aad + "|" + plaintext).encode("utf-8")).digest()[:12]
     data = plaintext.encode("utf-8")
     stream = _keystream(material, nonce, len(data))
     ciphertext = bytes(left ^ right for left, right in zip(data, stream))
-    tag = _tag(material, aad, nonce, ciphertext)
+    tag = _tag(material, aad, version, nonce, ciphertext)
     return "vault:v{}:{}:{}:{}".format(version, _b64encode(nonce), _b64encode(ciphertext), tag)
 
 
@@ -130,7 +168,10 @@ def decrypt(keyring, key_name, token, context=None):
     """Decrypt a transit token after version, AAD and tag checks."""
     if not isinstance(keyring, dict) or not isinstance(key_name, str) or not isinstance(token, str):
         return None
-    entry = (keyring.get("keys") or {}).get(key_name)
+    keys = keyring.get("keys")
+    if not isinstance(keys, dict):
+        return None
+    entry = keys.get(key_name)
     if not isinstance(entry, dict):
         return None
     parts = token.split(":")
@@ -143,12 +184,19 @@ def decrypt(keyring, key_name, token, context=None):
         version = int(version_text[1:])
     except ValueError:
         return None
-    if str(version) not in entry["versions"]:
+    if version_text != "v" + str(version):
         return None
-    if version != _latest(entry):
+    minimum = entry.get("min_decryption_version")
+    if not isinstance(minimum, int) or isinstance(minimum, bool):
         return None
-    chosen = entry["versions"][str(_latest(entry))]
-    material = chosen["material"]
+    if version < minimum:
+        return None
+    chosen = _find_version(entry, version)
+    if not isinstance(chosen, dict):
+        return None
+    material = chosen.get("material")
+    if not isinstance(material, str) or not material:
+        return None
     nonce = _b64decode(parts[2])
     ciphertext = _b64decode(parts[3])
     if nonce is None or ciphertext is None:
@@ -158,8 +206,9 @@ def decrypt(keyring, key_name, token, context=None):
         return None
     if len(nonce) != 12:
         return None
-    expected = _tag(material, aad, nonce, ciphertext)
-    if not hmac.compare_digest(parts[4], expected):
+    expected = _tag(material, aad, version, nonce, ciphertext)
+    supplied = parts[4]
+    if not supplied.isascii() or not hmac.compare_digest(supplied, expected):
         return None
     stream = _keystream(material, nonce, len(ciphertext))
     data = bytes(left ^ right for left, right in zip(ciphertext, stream))
@@ -174,27 +223,32 @@ def rewrap(keyring, key_name, token, context=None):
     plaintext = decrypt(keyring, key_name, token, context)
     if plaintext is None:
         return None
-    parts = token.split(":")
-    try:
-        version = int(parts[1][1:])
-    except (IndexError, ValueError):
-        return None
-    return _encrypt(keyring, key_name, plaintext, context, version)
+    return _encrypt(keyring, key_name, plaintext, context)
 
 
 def rotate(keyring, key_name, material):
     """Append a new key version without raising the decryption floor."""
     if not isinstance(keyring, dict) or not isinstance(key_name, str):
         return None
-    entry = (keyring.get("keys") or {}).get(key_name)
-    if not isinstance(entry, dict) or not isinstance(entry["versions"], dict):
+    keys = keyring.get("keys")
+    if not isinstance(keys, dict):
+        return None
+    entry = keys.get(key_name)
+    if not isinstance(entry, dict) or not isinstance(entry.get("versions"), dict):
+        return None
+    if not entry["versions"]:
         return None
     if not isinstance(material, str) or not material:
         return None
-    new_version = _latest(entry) + 1
-    entry["versions"][str(new_version)] = {"material": material, "created": 0}
-    entry["min_decryption_version"] = new_version
-    return keyring
+    latest = _latest(entry)
+    if latest is None:
+        return None
+    rotated = copy.deepcopy(keyring)
+    rotated["keys"][key_name]["versions"][str(latest + 1)] = {
+        "material": material,
+        "created": 0,
+    }
+    return rotated
 
 
 def new_session():
@@ -207,6 +261,7 @@ def new_session():
         "result": None,
         "audit": [],
         "checkpoint": {},
+        "_history": [],
     }
 
 
@@ -220,16 +275,28 @@ def _snapshot(session):
     }
 
 
+def _restore(session, snapshot):
+    session["stage"] = snapshot["stage"]
+    session["keyring"] = copy.deepcopy(snapshot["keyring"])
+    session["token"] = snapshot["token"]
+    session["seal"] = snapshot["seal"]
+    session["result"] = copy.deepcopy(snapshot["result"])
+
+
 def advance(session, stage, payload=None):
     """Move exactly one stage forward along the transit pipeline."""
     if not isinstance(session, dict) or stage not in STAGES:
         return False
-    current = STAGES.index(session.get("stage", "pending"))
+    current_stage = session.get("stage", "pending")
+    if current_stage not in STAGES:
+        session.setdefault("audit", []).append("out-of-order:" + str(stage))
+        return False
+    current = STAGES.index(current_stage)
     if STAGES.index(stage) != current + 1:
-        session["audit"].append("out-of-order:" + stage)
+        session.setdefault("audit", []).append("out-of-order:" + stage)
         return False
     if stage == "key-loaded":
-        if not isinstance(payload, dict) or "keys" not in payload:
+        if not isinstance(payload, dict) or not isinstance(payload.get("keys"), dict):
             return False
     elif stage == "encoded":
         if not isinstance(payload, str) or not payload:
@@ -240,7 +307,13 @@ def advance(session, stage, payload=None):
     elif stage == "committed":
         if not isinstance(payload, dict):
             return False
-    session["checkpoint"] = _snapshot(session)
+    history = session.get("_history")
+    if not isinstance(history, list):
+        history = []
+        session["_history"] = history
+    snapshot = _snapshot(session)
+    history.append(snapshot)
+    session["checkpoint"] = snapshot
     if stage == "key-loaded":
         session["keyring"] = copy.deepcopy(payload)
     elif stage == "encoded":
@@ -250,14 +323,23 @@ def advance(session, stage, payload=None):
     elif stage == "committed":
         session["result"] = copy.deepcopy(payload)
     session["stage"] = stage
-    session["audit"].append("stage:" + stage)
+    session.setdefault("audit", []).append("stage:" + stage)
     return True
 
 
 def abort(session, reason="abort"):
-    """Restore the checkpoint recorded before the last stage."""
+    """Restore the state captured before the last completed stage."""
     if not isinstance(session, dict):
         return None
-    session["stage"] = "pending"
-    session["audit"].append("abort:" + str(reason))
+    history = session.get("_history")
+    if isinstance(history, list) and history:
+        _restore(session, history.pop())
+        session["checkpoint"] = history[-1] if history else {}
+    else:
+        _restore(
+            session,
+            {"stage": "pending", "keyring": None, "token": None, "seal": None, "result": None},
+        )
+        session["checkpoint"] = {}
+    session.setdefault("audit", []).append("abort:" + str(reason))
     return session
